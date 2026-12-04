@@ -230,6 +230,20 @@ function Banner({ kind, children }) {
   return <div style={{background:c+"22",border:`1px solid ${c}44`,borderRadius:10,padding:"12px",marginBottom:16,fontSize:13,color:c,lineHeight:1.5}}>{children}</div>;
 }
 
+function DeleteRow({ label, what, onConfirm }) {
+  const [ask,setAsk]=useState(false);
+  if(!ask) return <div style={{textAlign:"center",marginTop:16}}><button onClick={()=>setAsk(true)} style={{background:"none",border:"none",color:T.red,fontSize:13,fontWeight:600,cursor:"pointer",padding:8,textDecoration:"underline"}}>{label}</button></div>;
+  return (
+    <div style={{marginTop:16,background:T.red+"18",border:`1px solid ${T.red}44`,borderRadius:10,padding:12}}>
+      <div style={{fontSize:13,color:T.text,marginBottom:10,lineHeight:1.5}}>Delete {what}? This can't be undone.</div>
+      <div style={{display:"flex",gap:10}}>
+        <Btn label="Keep it" variant="ghost" onClick={()=>setAsk(false)}/>
+        <button onClick={onConfirm} style={{flex:1,background:T.red,color:"#fff",border:"none",borderRadius:10,padding:11,fontSize:14,fontWeight:700,cursor:"pointer"}}>Yes, delete</button>
+      </div>
+    </div>
+  );
+}
+
 function BigButton({ loading, onClick, children }) {
   return (
     <button onClick={onClick} disabled={loading}
@@ -1271,10 +1285,10 @@ export default function App() {
         </div>
         {sheetError&&<Banner kind="error">{sheetError}</Banner>}
         <div style={{display:"flex",gap:10,marginTop:8}}>
-          {sheet==="editCheck"&&<Btn label="Delete" variant="danger" onClick={handleDeleteCheck}/>}
           <Btn label="Cancel" variant="ghost" onClick={closeSheet}/>
           <button onClick={sheet==="addCheck"?handleAddCheck:handleEditCheck} style={{flex:1,background:T.accent,color:"#fff",border:"none",borderRadius:10,padding:13,fontSize:14,fontWeight:700,cursor:"pointer"}}>Save</button>
         </div>
+        {sheet==="editCheck"&&<DeleteRow label="Delete this check" what="this check" onConfirm={handleDeleteCheck}/>}
       </Sheet>
 
       <Sheet open={sheet==="editFinancials"} onClose={closeSheet} title="Financial Details">
@@ -1317,10 +1331,10 @@ export default function App() {
         <TextArea label="Notes (optional)" value={form.notes||""} onChange={e=>setForm({...form,notes:e.target.value})}/>
         {sheetError&&<Banner kind="error">{sheetError}</Banner>}
         <div style={{display:"flex",gap:10,marginTop:8}}>
-          {sheet==="editTenancy"&&<Btn label="Delete" variant="danger" onClick={handleDeleteTenancy}/>}
           <Btn label="Cancel" variant="ghost" onClick={closeSheet}/>
           <button onClick={handleSaveTenancy} style={{flex:1,background:T.accent,color:"#fff",border:"none",borderRadius:10,padding:13,fontSize:14,fontWeight:700,cursor:"pointer"}}>Save</button>
         </div>
+        {sheet==="editTenancy"&&<DeleteRow label="Delete this tenancy" what="this tenancy record" onConfirm={handleDeleteTenancy}/>}
       </Sheet>
 
       <AccountSheet open={accountOpen} onClose={()=>setAccountOpen(false)} email={session.user.email}/>
