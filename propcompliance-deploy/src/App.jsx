@@ -95,7 +95,8 @@ function Btn({ label, onClick, variant="primary", small=false, disabled=false })
   return <button onClick={onClick} disabled={disabled} style={{...v[variant],borderRadius:10,padding:small?"5px 12px":"10px 20px",fontSize:small?12:14,fontWeight:700,cursor:disabled?"not-allowed":"pointer",whiteSpace:"nowrap",opacity:disabled?0.5:1}}>{label}</button>;
 }
 function Input({ label, ...props }) {
-  const inputStyle={width:"100%",background:T.surface,border:`1px solid ${T.border2}`,borderRadius:10,padding:"11px 12px",color:T.text,fontSize:15,outline:"none",boxSizing:"border-box"};
+  const inputStyle={width:"100%",background:T.surface,border:`1px solid ${T.border2}`,borderRadius:10,padding:"11px 12px",color:T.text,fontSize:15,outline:"none",boxSizing:"border-box",
+    ...(props.type==="date"?{display:"block",minWidth:0,maxWidth:"100%",minHeight:46,WebkitAppearance:"none",appearance:"none",textAlign:"left"}:{})};
   return (
     <div style={{marginBottom:14}}>
       {label&&<div style={{fontSize:11,fontWeight:700,color:T.muted,textTransform:"uppercase",letterSpacing:"0.08em",marginBottom:6}}>{label}</div>}
@@ -115,12 +116,24 @@ function TextArea({ label, ...props }) {
   );
 }
 function Sheet({ open, onClose, title, children }) {
+  const [dy,setDy]=useState(0);
+  const [dragging,setDragging]=useState(false);
+  const startY=useRef(null);
+  useEffect(()=>{
+    if(!open) { setDy(0); setDragging(false); return; }
+    const prev=document.body.style.overflow;
+    document.body.style.overflow="hidden";
+    return ()=>{ document.body.style.overflow=prev; };
+  },[open]);
   if(!open) return null;
+  const onStart=e=>{ startY.current=e.touches[0].clientY; setDragging(true); };
+  const onMove=e=>{ if(startY.current==null) return; const d=e.touches[0].clientY-startY.current; setDy(d>0?d:0); };
+  const onEnd=()=>{ const d=dy; startY.current=null; setDragging(false); if(d>90) onClose(); else setDy(0); };
   return (
-    <div style={{position:"fixed",inset:0,background:"#000000BB",zIndex:200,display:"flex",alignItems:"flex-end",justifyContent:"center"}} onClick={onClose}>
-      <div style={{background:T.surface2,borderRadius:"24px 24px 0 0",width:"100%",maxWidth:560,maxHeight:"90vh",overflowY:"auto",padding:"0 20px 40px"}} onClick={e=>e.stopPropagation()}>
-        <div style={{display:"flex",justifyContent:"center",padding:"12px 0 4px"}}><div style={{width:36,height:4,background:T.border2,borderRadius:2}}/></div>
-        {title&&<div style={{fontSize:18,fontWeight:800,color:T.text,padding:"12px 0 20px",letterSpacing:"-0.3px"}}>{title}</div>}
+    <div style={{position:"fixed",inset:0,background:"#000000BB",zIndex:200,display:"flex",alignItems:"flex-end",justifyContent:"center",overscrollBehavior:"contain"}} onClick={onClose}>
+      <div style={{background:T.surface2,borderRadius:"24px 24px 0 0",width:"100%",maxWidth:560,maxHeight:"90vh",overflowY:"auto",overscrollBehavior:"contain",padding:"0 20px 40px",transform:`translateY(${dy}px)`,transition:dragging?"none":"transform 0.2s ease"}} onClick={e=>e.stopPropagation()}>
+        <div onTouchStart={onStart} onTouchMove={onMove} onTouchEnd={onEnd} onTouchCancel={onEnd} style={{display:"flex",justifyContent:"center",padding:"14px 0 10px",touchAction:"none",cursor:"grab"}}><div style={{width:36,height:4,background:T.border2,borderRadius:2}}/></div>
+        {title&&<div style={{fontSize:18,fontWeight:800,color:T.text,padding:"6px 0 20px",letterSpacing:"-0.3px"}}>{title}</div>}
         {children}
       </div>
     </div>
