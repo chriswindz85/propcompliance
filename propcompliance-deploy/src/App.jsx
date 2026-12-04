@@ -21,7 +21,7 @@ const T = {
 };
 
 // ─── Constants ────────────────────────────────────────────────────────────────
-const CHECK_TYPES    = ["Gas Safety","EICR","Buildings Insurance","Contents Insurance","EPC","Boiler Service","HMO Licence","Fire Risk Assessment","PAT Testing","Legionella Risk Assessment"];
+const CHECK_TYPES    = ["Gas Safety","EICR","Buildings Insurance","Contents Insurance","EPC","Boiler Service","HMO Licence","Fire Risk Assessment","PAT Testing","Legionella Risk Assessment","Rent Smart Wales Registration"];
 const PROPERTY_TYPES = ["BTL","HMO","Commercial","Mixed Use"];
 const FIN_FIELDS     = [
   { key:"purchase_price",   label:"Purchase Price",        type:"number" },
@@ -49,6 +49,34 @@ function fmtDate(d) { if(!d) return "—"; return new Date(d).toLocaleDateString
 function formatDue(d) { const days=getDaysUntil(d),date=fmtDate(d); if(days<0) return `${Math.abs(days)}d overdue`; if(days===0) return "Due today"; if(days<=90) return `${days}d · ${date}`; return date; }
 function fmtGBP(n) { if(n==null||n==="") return "—"; return "£"+Number(n).toLocaleString("en-GB"); }
 function fixUrl(u) { const t=(u||"").trim(); if(!t) return ""; return /^https?:\/\//i.test(t)?t:"https://"+t; }
+const DOC_BUCKET="property-documents", DOC_MAX_MB=10;
+function docNameSafe(n) { return (n||"document").replace(/[^A-Za-z0-9._-]+/g,"_").slice(-80)||"document"; }
+function docProblem(file) {
+  if(!file) return "No file chosen.";
+  const okType=/^(application\/pdf|image\/(jpeg|png|webp|heic|heif))$/i.test(file.type)||/\.(pdf|jpe?g|png|webp|heic|heif)$/i.test(file.name||"");
+  if(!okType) return "Please choose a PDF or a photo (JPG, PNG or HEIC).";
+  if(file.size>DOC_MAX_MB*1024*1024) return "That file is over "+DOC_MAX_MB+" MB. Please choose a smaller one.";
+  return "";
+}
+async function uploadDoc(propertyId,checkId,file) {
+  const path=propertyId+"/"+checkId+"/"+Date.now()+"-"+docNameSafe(file.name);
+  const { error } = await supabase.storage.from(DOC_BUCKET).upload(path,file,{contentType:file.type||undefined,upsert:false});
+  if(error) throw error;
+  return path;
+}
+async function removeDocFile(path) { if(path) { try { await supabase.storage.from(DOC_BUCKET).remove([path]); } catch(e) {} } }
+async function downloadDoc(check) {
+  const { data, error } = await supabase.storage.from(DOC_BUCKET).createSignedUrl(check.doc_path,120,{download:check.doc_name||true});
+  if(error||!data) throw (error||new Error("Couldn't open the file."));
+  window.location.href=data.signedUrl;
+}
+async function shareDoc(check) {
+  const { data, error } = await supabase.storage.from(DOC_BUCKET).download(check.doc_path);
+  if(error||!data) throw (error||new Error("Couldn't open the file."));
+  const file=new File([data],check.doc_name||"document",{type:data.type||"application/octet-stream"});
+  if(navigator.canShare&&navigator.canShare({files:[file]})) { await navigator.share({files:[file],title:file.name}); return; }
+  await downloadDoc(check);
+}
 function isCurrentTenancy(t) { return !t.end_date || getDaysUntil(t.end_date)>=0; }
 function newId() { return Math.random().toString(36).slice(2,9); }
 
@@ -145,7 +173,7 @@ function CheckRow({ check, subtitle, onEdit }) {
     <div onClick={onEdit} style={{display:"flex",alignItems:"center",gap:12,padding:"13px 14px",borderRadius:12,marginBottom:6,background:T.surface,border:`1px solid ${T.border}`,cursor:"pointer",borderLeft:`3px solid ${s==="ok"?T.border:c}`}}>
       <div style={{width:8,height:8,borderRadius:"50%",background:c,flexShrink:0,boxShadow:`0 0 8px ${c}`}}/>
       <div style={{flex:1,minWidth:0}}>
-        <div style={{fontSize:14,fontWeight:700,color:T.text}}>{check.type}{check.doc_link&&<span title="Has a document link" style={{marginLeft:6,fontSize:12}}>📎</span>}{check.notes&&<span title="Has notes" style={{marginLeft:4,fontSize:12}}>📝</span>}</div>
+        <div style={{fontSize:14,fontWeight:700,color:T.text}}>{check.type}{check.doc_path&&<span title="Has a stored document" style={{marginLeft:6,fontSize:12}}>📄</span>}{check.doc_link&&<span title="Has a document link" style={{marginLeft:6,fontSize:12}}>📎</span>}{check.notes&&<span title="Has notes" style={{marginLeft:4,fontSize:12}}>📝</span>}</div>
         {subtitle&&<div style={{fontSize:11,color:T.muted,marginTop:1,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{subtitle}</div>}
       </div>
       <div style={{fontSize:12,fontWeight:600,color:s==="ok"?T.muted:c,flexShrink:0}}>{formatDue(check.due)}</div>
@@ -526,6 +554,8 @@ export default function App() {
   const [propTab,setPropTab]   = useState("compliance");
   const [sheet,setSheet]       = useState(null);
   const [sheetTarget,setSheetTarget] = useState(null);
+  const [pendingDoc,setPendingDoc] = useState(null);
+  const [docBusy,setDocBusy] = useState(false);
   const [form,setForm]         = useState({});
   const [copyDone,setCopyDone] = useState(false);
   const [recovering,setRecovering] = useState(false);
@@ -592,14 +622,14 @@ export default function App() {
 
   function openSheet(name,target=null) {
     setSheet(name); setSheetTarget(target); setSheetError(null);
-    if(name==="editCheck"&&target)   setForm({type:target.type,due:target.due||"",doc_link:target.doc_link||"",notes:target.notes||""});
+    if(name==="editCheck"&&target)   setForm({type:target.type,due:target.due||"",doc_link:target.doc_link||"",notes:target.notes||"",doc_path:target.doc_path||"",doc_name:target.doc_name||""});
     else if(name==="addTenancy")     setForm({rent_frequency:"monthly"});
     else if(name==="editTenancy"&&target) setForm({...target});
     else if(name==="editFinancials"&&target) setForm({...target,leasehold:!!target.is_leasehold});
     else if(name==="editProperty"&&target) setForm({address:target.address,type:target.type,tenants:target.tenants,purchase_date:target.purchase_date||"",notes:target.notes||""});
     else setForm({});
   }
-  function closeSheet() { setSheet(null); setSheetTarget(null); setForm({}); setSheetError(null); }
+  function closeSheet() { setSheet(null); setSheetTarget(null); setForm({}); setSheetError(null); setPendingDoc(null); setDocBusy(false); }
 
   // ── CRUD ──
   async function handleAddCompany() {
@@ -642,8 +672,62 @@ export default function App() {
     if(!form.type||!form.due||!sheetTarget) return;
     const { data, error } = await supabase.from("checks").insert({property_id:sheetTarget.propertyId,type:form.type,due:form.due,doc_link:fixUrl(form.doc_link)||null,notes:(form.notes||"").trim()||null}).select().single();
     if(error) { setSheetError("Couldn't save: "+error.message); return; }
-    if(data) setChecks(prev=>[...prev,data]);
+    let row=data;
+    if(data&&pendingDoc) {
+      setDocBusy(true);
+      try {
+        const path=await uploadDoc(data.property_id,data.id,pendingDoc);
+        const up=await supabase.from("checks").update({doc_path:path,doc_name:pendingDoc.name}).eq("id",data.id).select().single();
+        if(up.error) { await removeDocFile(path); throw up.error; }
+        row=up.data;
+      } catch(e) {
+        setChecks(prev=>[...prev,data]); setPendingDoc(null); setDocBusy(false);
+        setSheet("editCheck"); setSheetTarget(data);
+        setForm({type:data.type,due:data.due||"",doc_link:data.doc_link||"",notes:data.notes||"",doc_path:"",doc_name:""});
+        setSheetError("The check was saved, but the file didn't upload: "+(e.message||"unknown error")+". You can attach it again here.");
+        return;
+      }
+    }
+    if(row) setChecks(prev=>[...prev,row]);
     closeSheet();
+  }
+  async function handleDocPicked(file) {
+    const bad=docProblem(file);
+    if(bad) { setSheetError(bad); return; }
+    setSheetError(null);
+    if(sheet==="addCheck") { setPendingDoc(file); return; }
+    if(!sheetTarget) return;
+    setDocBusy(true);
+    try {
+      const oldPath=sheetTarget.doc_path;
+      const path=await uploadDoc(sheetTarget.property_id,sheetTarget.id,file);
+      const { data, error } = await supabase.from("checks").update({doc_path:path,doc_name:file.name}).eq("id",sheetTarget.id).select().single();
+      if(error) { await removeDocFile(path); throw error; }
+      if(oldPath) await removeDocFile(oldPath);
+      setChecks(prev=>prev.map(ch=>ch.id===data.id?data:ch));
+      setSheetTarget(data); setForm(f=>({...f,doc_path:data.doc_path,doc_name:data.doc_name}));
+    } catch(e) { setSheetError("Couldn't save the file: "+(e.message||"unknown error")); }
+    setDocBusy(false);
+  }
+  async function handleDocRemove() {
+    if(sheet==="addCheck") { setPendingDoc(null); return; }
+    if(!sheetTarget||!sheetTarget.doc_path) return;
+    if(!window.confirm("Remove this document from the check?")) return;
+    setDocBusy(true);
+    const oldPath=sheetTarget.doc_path;
+    const { data, error } = await supabase.from("checks").update({doc_path:null,doc_name:null}).eq("id",sheetTarget.id).select().single();
+    if(error) { setSheetError("Couldn't remove it: "+error.message); setDocBusy(false); return; }
+    await removeDocFile(oldPath);
+    setChecks(prev=>prev.map(ch=>ch.id===data.id?data:ch));
+    setSheetTarget(data); setForm(f=>({...f,doc_path:"",doc_name:""}));
+    setDocBusy(false);
+  }
+  async function handleDocOpen(kind) {
+    if(!sheetTarget) return;
+    setDocBusy(true); setSheetError(null);
+    try { if(kind==="share") await shareDoc(sheetTarget); else await downloadDoc(sheetTarget); }
+    catch(e) { if(e&&e.name!=="AbortError") setSheetError("Couldn't open the file: "+(e.message||"unknown error")); }
+    setDocBusy(false);
   }
   async function handleEditCheck() {
     if(!form.type||!form.due||!sheetTarget) return;
@@ -654,6 +738,7 @@ export default function App() {
   }
   async function handleDeleteCheck() {
     if(!sheetTarget) return;
+    if(sheetTarget.doc_path) await removeDocFile(sheetTarget.doc_path);
     await supabase.from("checks").delete().eq("id",sheetTarget.id);
     setChecks(prev=>prev.filter(ch=>ch.id!==sheetTarget.id));
     closeSheet();
@@ -1166,6 +1251,24 @@ export default function App() {
         <Input label="Document link (optional)" type="text" inputMode="url" autoCapitalize="none" value={form.doc_link||""} onChange={e=>setForm({...form,doc_link:e.target.value})} placeholder="Paste a Google Drive / Dropbox / OneDrive link"/>
         {form.doc_link&&<a href={fixUrl(form.doc_link)} target="_blank" rel="noopener noreferrer" style={{display:"inline-block",fontSize:13,fontWeight:600,color:T.accent,textDecoration:"none",margin:"-6px 0 14px"}}>Open document ↗</a>}
         <TextArea label="Notes (optional)" value={form.notes||""} onChange={e=>setForm({...form,notes:e.target.value})} placeholder="Engineer, certificate number, anything useful…"/>
+        {form.type==="Rent Smart Wales Registration"&&<div style={{fontSize:12,color:T.muted,margin:"-6px 0 14px"}}>Put the registration number in Notes. Registration lasts 5 years, so use the expiry date above.</div>}
+        <div style={{marginBottom:14}}>
+          <div style={{fontSize:11,fontWeight:700,color:T.muted,textTransform:"uppercase",letterSpacing:"0.08em",marginBottom:6}}>Document (optional)</div>
+          {(form.doc_path||pendingDoc)
+            ? <div style={{background:T.surface,border:`1px solid ${T.border2}`,borderRadius:10,padding:"11px 12px"}}>
+                <div style={{fontSize:14,fontWeight:600,color:T.text,overflowWrap:"anywhere",marginBottom:form.doc_path?10:4}}>📄 {pendingDoc?pendingDoc.name:form.doc_name}</div>
+                {pendingDoc&&<div style={{fontSize:12,color:T.muted,marginBottom:8}}>It will be uploaded when you tap Save.</div>}
+                <div style={{display:"flex",gap:8,flexWrap:"wrap"}}>
+                  {form.doc_path&&!pendingDoc&&<Btn label="Download" small variant="ghost" disabled={docBusy} onClick={()=>handleDocOpen("download")}/>}
+                  {form.doc_path&&!pendingDoc&&<Btn label="Share / email" small variant="ghost" disabled={docBusy} onClick={()=>handleDocOpen("share")}/>}
+                  <label style={{display:"inline-block"}}><span style={{display:"inline-block",border:`1px solid ${T.border2}`,color:T.text,borderRadius:10,padding:"5px 12px",fontSize:12,fontWeight:700,cursor:docBusy?"not-allowed":"pointer",opacity:docBusy?0.5:1}}>Replace</span><input type="file" accept="application/pdf,image/*,.pdf,.heic,.heif" disabled={docBusy} onChange={e=>{const f=e.target.files&&e.target.files[0]; e.target.value=""; if(f) handleDocPicked(f);}} style={{display:"none"}}/></label>
+                  <Btn label="Remove" small variant="danger" disabled={docBusy} onClick={handleDocRemove}/>
+                </div>
+              </div>
+            : <label style={{display:"block"}}><span style={{display:"block",textAlign:"center",border:`1px dashed ${T.border2}`,color:T.accent,borderRadius:10,padding:"13px 12px",fontSize:14,fontWeight:700,cursor:docBusy?"not-allowed":"pointer",opacity:docBusy?0.5:1}}>{docBusy?"Working…":"Attach a PDF or photo"}</span><input type="file" accept="application/pdf,image/*,.pdf,.heic,.heif" disabled={docBusy} onChange={e=>{const f=e.target.files&&e.target.files[0]; e.target.value=""; if(f) handleDocPicked(f);}} style={{display:"none"}}/></label>
+          }
+          {docBusy&&<div style={{fontSize:12,color:T.muted,marginTop:6}}>Working on the file, please wait…</div>}
+        </div>
         {sheetError&&<Banner kind="error">{sheetError}</Banner>}
         <div style={{display:"flex",gap:10,marginTop:8}}>
           {sheet==="editCheck"&&<Btn label="Delete" variant="danger" onClick={handleDeleteCheck}/>}
