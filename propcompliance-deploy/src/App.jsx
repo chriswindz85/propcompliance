@@ -230,6 +230,20 @@ function Banner({ kind, children }) {
   return <div style={{background:c+"22",border:`1px solid ${c}44`,borderRadius:10,padding:"12px",marginBottom:16,fontSize:13,color:c,lineHeight:1.5}}>{children}</div>;
 }
 
+function LockBoxRow({ code }) {
+  const [show,setShow]=useState(false);
+  return (
+    <div style={{display:"flex",alignItems:"center",gap:10,background:T.surface,border:`1px solid ${T.border2}`,borderRadius:10,padding:"10px 12px",marginBottom:16}}>
+      <span style={{fontSize:16}}>🔑</span>
+      <div style={{flex:1,minWidth:0}}>
+        <div style={{fontSize:11,fontWeight:700,color:T.muted,textTransform:"uppercase",letterSpacing:"0.08em"}}>Lock box</div>
+        <div style={{fontSize:15,color:T.text,fontWeight:600,wordBreak:"break-word"}}>{show?code:"••••••"}</div>
+      </div>
+      <button onClick={()=>setShow(!show)} style={{background:"none",border:`1px solid ${T.border2}`,borderRadius:8,color:T.accent,fontSize:13,fontWeight:700,padding:"6px 12px",cursor:"pointer"}}>{show?"Hide":"Show"}</button>
+    </div>
+  );
+}
+
 function DeleteRow({ label, what, onConfirm }) {
   const [ask,setAsk]=useState(false);
   if(!ask) return <div style={{textAlign:"center",marginTop:16}}><button onClick={()=>setAsk(true)} style={{background:"none",border:"none",color:T.red,fontSize:13,fontWeight:600,cursor:"pointer",padding:8,textDecoration:"underline"}}>{label}</button></div>;
@@ -640,7 +654,7 @@ export default function App() {
     else if(name==="addTenancy")     setForm({rent_frequency:"monthly"});
     else if(name==="editTenancy"&&target) setForm({...target});
     else if(name==="editFinancials"&&target) setForm({...target,leasehold:!!target.is_leasehold});
-    else if(name==="editProperty"&&target) setForm({address:target.address,type:target.type,tenants:target.tenants,purchase_date:target.purchase_date||"",notes:target.notes||""});
+    else if(name==="editProperty"&&target) setForm({address:target.address,type:target.type,tenants:target.tenants,purchase_date:target.purchase_date||"",notes:target.notes||"",lockbox_code:target.lockbox_code||""});
     else setForm({});
   }
   function closeSheet() { setSheet(null); setSheetTarget(null); setForm({}); setSheetError(null); setPendingDoc(null); setDocBusy(false); }
@@ -662,13 +676,13 @@ export default function App() {
   }
   async function handleAddProperty() {
     if(!form.address||!sheetTarget) return;
-    const { data } = await supabase.from("properties").insert({company_id:sheetTarget.companyId,address:form.address,type:form.type||"BTL",tenants:parseInt(form.tenants)||1,purchase_date:form.purchase_date||null,notes:form.notes||null}).select().single();
+    const { data } = await supabase.from("properties").insert({company_id:sheetTarget.companyId,address:form.address,type:form.type||"BTL",tenants:parseInt(form.tenants)||1,purchase_date:form.purchase_date||null,notes:form.notes||null,lockbox_code:(form.lockbox_code||"").trim()||null}).select().single();
     if(data) setProperties(prev=>[...prev,data]);
     closeSheet();
   }
   async function handleEditProperty() {
     if(!form.address||!sheetTarget) return;
-    const updates = {address:form.address,type:form.type,tenants:parseInt(form.tenants)||1,purchase_date:form.purchase_date||null,notes:form.notes||null};
+    const updates = {address:form.address,type:form.type,tenants:parseInt(form.tenants)||1,purchase_date:form.purchase_date||null,notes:form.notes||null,lockbox_code:(form.lockbox_code||"").trim()||null};
     const { data } = await supabase.from("properties").update(updates).eq("id",sheetTarget.id).select().single();
     if(data) setProperties(prev=>prev.map(p=>p.id===sheetTarget.id?data:p));
     closeSheet();
@@ -1052,6 +1066,7 @@ export default function App() {
               <Btn label="Delete" variant="danger" small onClick={()=>openSheet("deleteProperty",property)}/>
             </div>
           </div>
+          {property.lockbox_code&&<LockBoxRow key={property.id} code={property.lockbox_code}/>}
 
           {!isIPad&&(
             <div style={{display:"flex",background:T.surface,borderRadius:12,padding:4,marginBottom:16,gap:3}}>
@@ -1228,6 +1243,7 @@ export default function App() {
         </div>
         <Input label="Number of tenants" type="number" min="1" value={form.tenants||""} onChange={e=>setForm({...form,tenants:e.target.value})}/>
         <Input label="Purchase date (optional)" type="date" value={form.purchase_date||""} onChange={e=>setForm({...form,purchase_date:e.target.value})}/>
+        <Input label="Lock box code (optional)" type="text" autoComplete="off" value={form.lockbox_code||""} onChange={e=>setForm({...form,lockbox_code:e.target.value})} placeholder="e.g. 4821 — and where the box is"/>
         <div style={{display:"flex",gap:10,marginTop:8}}><Btn label="Cancel" variant="ghost" onClick={closeSheet}/><button onClick={handleAddProperty} style={{flex:1,background:T.accent,color:"#fff",border:"none",borderRadius:10,padding:13,fontSize:14,fontWeight:700,cursor:"pointer"}}>Add Property</button></div>
       </Sheet>
 
@@ -1241,6 +1257,7 @@ export default function App() {
         </div>
         <Input label="Number of tenants" type="number" min="1" value={form.tenants||""} onChange={e=>setForm({...form,tenants:e.target.value})}/>
         <Input label="Purchase date" type="date" value={form.purchase_date||""} onChange={e=>setForm({...form,purchase_date:e.target.value})}/>
+        <Input label="Lock box code (optional)" type="text" autoComplete="off" value={form.lockbox_code||""} onChange={e=>setForm({...form,lockbox_code:e.target.value})} placeholder="e.g. 4821 — and where the box is"/>
         <Input label="Notes" value={form.notes||""} onChange={e=>setForm({...form,notes:e.target.value})} placeholder="Any notes about this property…"/>
         <div style={{display:"flex",gap:10,marginTop:8}}><Btn label="Cancel" variant="ghost" onClick={closeSheet}/><button onClick={handleEditProperty} style={{flex:1,background:T.accent,color:"#fff",border:"none",borderRadius:10,padding:13,fontSize:14,fontWeight:700,cursor:"pointer"}}>Save</button></div>
       </Sheet>
