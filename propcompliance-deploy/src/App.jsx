@@ -89,7 +89,7 @@ function useDevice() {
 function buildWAText(allChecks) {
   const up=allChecks.filter(ch=>getDaysUntil(ch.due)<=90);
   if(!up.length) return "✅ No compliance tasks due in the next 90 days!";
-  const fmt=ch=>`  • ${ch.type} — ${ch.property_address?.split(",")[0]} (${fmtDate(ch.due)})`;
+  const fmt=ch=>`  • ${ch.type} — ${ch.property_address?.split(",")[0]} (${ch.dueLabel||fmtDate(ch.due)})`;
   const lines=["📋 *Property Compliance Update*\n"];
   const od=up.filter(ch=>getDaysUntil(ch.due)<0), ur=up.filter(ch=>{const d=getDaysUntil(ch.due);return d>=0&&d<=30;}), so=up.filter(ch=>{const d=getDaysUntil(ch.due);return d>30&&d<=90;});
   if(od.length) lines.push(`🔴 *Overdue*\n${od.map(fmt).join("\n")}`);
@@ -176,7 +176,7 @@ function CheckRow({ check, subtitle, onEdit }) {
         <div style={{fontSize:14,fontWeight:700,color:T.text}}>{check.type}{check.doc_path&&<span title="Has a stored document" style={{marginLeft:6,fontSize:12}}>📄</span>}{check.doc_link&&<span title="Has a document link" style={{marginLeft:6,fontSize:12}}>📎</span>}{check.notes&&<span title="Has notes" style={{marginLeft:4,fontSize:12}}>📝</span>}</div>
         {subtitle&&<div style={{fontSize:11,color:T.muted,marginTop:1,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{subtitle}</div>}
       </div>
-      <div style={{fontSize:12,fontWeight:600,color:s==="ok"?T.muted:c,flexShrink:0}}>{formatDue(check.due)}</div>
+      <div style={{fontSize:12,fontWeight:600,color:s==="ok"?T.muted:c,flexShrink:0}}>{check.dueLabel||formatDue(check.due)}</div>
     </div>
   );
 }
@@ -255,6 +255,338 @@ function DeleteRow({ label, what, onConfirm }) {
         <button onClick={onConfirm} style={{flex:1,background:T.red,color:"#fff",border:"none",borderRadius:10,padding:11,fontSize:14,fontWeight:700,cursor:"pointer"}}>Yes, delete</button>
       </div>
     </div>
+  );
+}
+
+// ─── Welsh occupation deposit ────────────────────────────────────────────────
+// Status always comes from the database view tenancy_deposit_status (one place).
+// Nothing here works out "done" on its own and nothing here sends or creates paperwork.
+const DEPOSIT_METHODS=[["in_person","In person"],["post","Post"],["email","Email"],["other","Other (describe)"]];
+const DEPOSIT_ROLES=[["contract_holder","Contract-holder"],["paid_on_behalf","Paid the deposit on their behalf"]];
+const DEPOSIT_CHECKLIST=[["has_required_info_signed","Required information, including the landlord's signed certificate"],["has_scheme_explanatory_info","The scheme's explanatory information (leaflet or terms from the scheme)"]];
+function depositLabel(st) {
+  if(!st) return null;
+  const d=st.deadline?fmtDate(st.deadline):"";
+  switch(st.status) {
+    case "not_recorded":         return {text:"Deposit not recorded yet, check now",color:T.amber,short:"Not recorded, check now",checkNow:true};
+    case "no_deposit":           return {text:"No deposit (confirmed)",color:T.muted,short:"No deposit"};
+    case "payment_date_unknown": return {text:"Payment date unknown, check now",color:T.orange,short:"Payment date unknown, check now",checkNow:true};
+    case "manual_review":        return {text:"Needs manual review",color:T.purple,short:"Needs manual review",checkNow:true};
+    case "open":                 return {text:st.days_left===0?`Open: due today (${d})`:`Open: due by ${d} (${st.days_left} day${st.days_left===1?"":"s"} left)`,color:T.amber,short:"Open"};
+    case "overdue":              return {text:`Overdue: deadline was ${d}`,color:T.red,short:"Overdue"};
+    case "recorded_on_time":     return {text:"Recorded on time",color:T.green,short:"Recorded on time"};
+    case "recorded_late":        return {text:`Recorded late (deadline was ${d})`,color:T.orange,short:"Recorded late"};
+    default:                     return {text:String(st.status),color:T.muted,short:String(st.status)};
+  }
+}
+async function uploadDepositFile(tenancy,kind,file) {
+  const path=`${tenancy.property_id}/deposit/${tenancy.id}/${kind}/${Date.now()}-${docNameSafe(file.name)}`;
+  const { error } = await supabase.storage.from(DOC_BUCKET).upload(path,file,{contentType:file.type||undefined,upsert:false});
+  if(error) throw error;
+  return path;
+}
+const SMALL_LABEL={fontSize:11,fontWeight:700,color:T.muted,textTransform:"uppercase",letterSpacing:"0.08em",marginBottom:6};
+function TickRow({ checked, onChange, disabled, children }) {
+  return (
+    <label style={{display:"flex",gap:10,alignItems:"flex-start",fontSize:13,color:T.text,lineHeight:1.45,marginBottom:10,cursor:disabled?"not-allowed":"pointer",opacity:disabled?0.6:1}}>
+      <input type="checkbox" checked={!!checked} disabled={disabled} onChange={e=>onChange(e.target.checked)} style={{width:20,height:20,flexShrink:0,marginTop:0}}/>
+      <span>{children}</span>
+    </label>
+  );
+}
+function FilePick({ label, disabled, onPick }) {
+  return (
+    <label style={{display:"inline-block"}}>
+      <span style={{display:"inline-block",border:`1px solid ${T.border2}`,color:T.accent,borderRadius:10,padding:"7px 14px",fontSize:13,fontWeight:700,cursor:disabled?"not-allowed":"pointer",opacity:disabled?0.5:1}}>{label}</span>
+      <input type="file" accept="application/pdf,image/*,.pdf,.heic,.heif" disabled={disabled} onChange={e=>{const f=e.target.files&&e.target.files[0]; e.target.value=""; if(f) onPick(f);}} style={{display:"none"}}/>
+    </label>
+  );
+}
+
+function DepositSheet({ tenancy, companies, onClose, onChanged }) {
+  const tid=tenancy?.id;
+  const [t,setT]=useState(tenancy);
+  const [f,setF]=useState({});
+  const [st,setSt]=useState(null);
+  const [recips,setRecips]=useState([]);
+  const [rStatus,setRStatus]=useState({});
+  const [evid,setEvid]=useState([]);
+  const [links,setLinks]=useState([]);
+  const [notReady,setNotReady]=useState(false);
+  const [busy,setBusy]=useState(false);
+  const [err,setErr]=useState(null);
+  const [saved,setSaved]=useState(false);
+  const [reviewOk,setReviewOk]=useState(false);
+  const [newR,setNewR]=useState({name:"",role:"contract_holder"});
+  const [rEdit,setREdit]=useState({});
+  const [evDesc,setEvDesc]=useState("");
+
+  function formFrom(row) {
+    return {
+      deposit_taken: row.deposit_taken||"",
+      deposit_amount: row.deposit_amount??"",
+      deposit_scheme: row.deposit_scheme||"",
+      deposit_ref: row.deposit_ref||"",
+      deposit_date: row.deposit_date||"",
+      deposit_protected_date: row.deposit_protected_date||"",
+      landlord: row.deposit_landlord_company_id ? row.deposit_landlord_company_id : (row.deposit_landlord_other ? "__other" : ""),
+      deposit_landlord_other: row.deposit_landlord_other||"",
+    };
+  }
+  async function load(resetForm) {
+    if(!tid) return;
+    const [tr,sr,rr,rsr,er,lr]=await Promise.all([
+      supabase.from("tenancies").select("*").eq("id",tid).maybeSingle(),
+      supabase.from("tenancy_deposit_status").select("*").eq("tenancy_id",tid).maybeSingle(),
+      supabase.from("deposit_recipients").select("*").eq("tenancy_id",tid).order("created_at"),
+      supabase.from("deposit_recipient_status").select("*").eq("tenancy_id",tid),
+      supabase.from("deposit_evidence").select("*").eq("tenancy_id",tid).order("created_at"),
+      supabase.from("deposit_evidence_recipients").select("*").eq("tenancy_id",tid),
+    ]);
+    if(sr.error||rr.error||er.error) { setNotReady(true); return; }
+    setNotReady(false);
+    if(tr.data) { setT(tr.data); if(resetForm) setF(formFrom(tr.data)); }
+    setSt(sr.data||null);
+    setRecips(rr.data||[]);
+    setRStatus(Object.fromEntries((rsr.data||[]).map(x=>[x.recipient_id,x])));
+    setEvid(er.data||[]);
+    setLinks(lr.data||[]);
+    setREdit(Object.fromEntries((rr.data||[]).map(r=>[r.id,{given_date:r.given_date||"",given_method:r.given_method||"",given_method_note:r.given_method_note||""}])));
+  }
+  useEffect(()=>{ if(tid) { setT(tenancy); setF(formFrom(tenancy)); setErr(null); setSaved(false); setReviewOk(false); setNewR({name:"",role:"contract_holder"}); setEvDesc(""); load(true); } },[tid]);
+
+  async function run(fn) {
+    setBusy(true); setErr(null); setSaved(false);
+    try { await fn(); await load(false); onChanged&&onChanged(); }
+    catch(e) { setErr(e?.message||String(e)); }
+    setBusy(false);
+  }
+  const chk=res=>{ if(res&&res.error) throw res.error; return res; };
+
+  function saveDetails() {
+    if(f.landlord==="__other"&&!(f.deposit_landlord_other||"").trim()) { setErr("Type the landlord's name as it appears on the contract, or choose a company."); return; }
+    return run(async()=>{
+      const taken=f.deposit_taken||null;
+      const payload={
+        deposit_taken: taken,
+        deposit_amount: f.deposit_amount===""||f.deposit_amount==null ? null : parseFloat(f.deposit_amount),
+        deposit_scheme: f.deposit_scheme||null,
+        deposit_ref: (f.deposit_ref||"").trim()||null,
+        deposit_date: f.deposit_date||null,
+        deposit_protected_date: f.deposit_protected_date||null,
+        deposit_landlord_company_id: f.landlord&&f.landlord!=="__other" ? f.landlord : null,
+        deposit_landlord_other: f.landlord==="__other" ? (f.deposit_landlord_other||"").trim() : null,
+      };
+      if(t.deposit_needs_review&&reviewOk) { payload.deposit_needs_review=false; payload.deposit_review_note=null; }
+      chk(await supabase.from("tenancies").update(payload).eq("id",tid));
+      setReviewOk(false); setSaved(true);
+    });
+  }
+  const setComplete=v=>run(async()=>{ chk(await supabase.from("tenancies").update({deposit_recipients_complete:v}).eq("id",tid)); });
+  function addRecipient() {
+    if(!(newR.name||"").trim()) { setErr("Enter the person's name."); return; }
+    return run(async()=>{
+      chk(await supabase.from("deposit_recipients").insert({tenancy_id:tid,name:newR.name.trim(),role:newR.role}));
+      setNewR({name:"",role:newR.role});
+    });
+  }
+  function saveRecipient(r) {
+    const e=rEdit[r.id]||{};
+    if(e.given_method==="other"&&!(e.given_method_note||"").trim()) { setErr("Describe how it was given when you choose 'Other'."); return; }
+    return run(async()=>{
+      chk(await supabase.from("deposit_recipients").update({given_date:e.given_date||null,given_method:e.given_method||null,given_method_note:(e.given_method_note||"").trim()||null}).eq("id",r.id));
+    });
+  }
+  const removeRecipient=r=>run(async()=>{ chk(await supabase.from("deposit_recipients").delete().eq("id",r.id)); });
+  function pickCert(file) {
+    const bad=docProblem(file); if(bad) { setErr(bad); return; }
+    return run(async()=>{
+      const old=t.deposit_cert_path;
+      const path=await uploadDepositFile(t,"certificate",file);
+      const res=await supabase.from("tenancies").update({deposit_cert_path:path,deposit_cert_name:file.name}).eq("id",tid);
+      if(res.error) { await removeDocFile(path); throw res.error; }
+      if(old) await removeDocFile(old);
+    });
+  }
+  const removeCert=()=>{ if(!window.confirm("Remove the scheme certificate file?")) return; return run(async()=>{
+    const old=t.deposit_cert_path;
+    chk(await supabase.from("tenancies").update({deposit_cert_path:null,deposit_cert_name:null}).eq("id",tid));
+    await removeDocFile(old);
+  }); };
+  function pickEvidence(file) {
+    const bad=docProblem(file); if(bad) { setErr(bad); return; }
+    return run(async()=>{
+      const path=await uploadDepositFile(t,"evidence",file);
+      const res=await supabase.from("deposit_evidence").insert({tenancy_id:tid,doc_path:path,doc_name:file.name,description:(evDesc||"").trim()||null});
+      if(res.error) { await removeDocFile(path); throw res.error; }
+      setEvDesc("");
+    });
+  }
+  const setEvFlag=(ev,key,v)=>run(async()=>{ chk(await supabase.from("deposit_evidence").update({[key]:v}).eq("id",ev.id)); });
+  const setEvDescription=(ev,v)=>run(async()=>{ chk(await supabase.from("deposit_evidence").update({description:(v||"").trim()||null}).eq("id",ev.id)); });
+  const setLink=(ev,r,v)=>run(async()=>{
+    if(v) chk(await supabase.from("deposit_evidence_recipients").insert({evidence_id:ev.id,recipient_id:r.id,tenancy_id:tid}));
+    else  chk(await supabase.from("deposit_evidence_recipients").delete().eq("evidence_id",ev.id).eq("recipient_id",r.id));
+  });
+  const removeEvidence=ev=>{ if(!window.confirm("Remove this evidence file?")) return; return run(async()=>{
+    chk(await supabase.from("deposit_evidence").delete().eq("id",ev.id));
+    await removeDocFile(ev.doc_path);
+  }); };
+  async function openFile(path,name,kind) {
+    setErr(null);
+    try { const d={doc_path:path,doc_name:name}; if(kind==="share") await shareDoc(d); else await downloadDoc(d); }
+    catch(e) { if(e&&e.name!=="AbortError") setErr("Couldn't open the file: "+(e.message||"unknown error")); }
+  }
+
+  const lab=depositLabel(st);
+  const savedTaken=t?.deposit_taken;
+  const box={background:T.surface,border:`1px solid ${T.border}`,borderRadius:12,padding:12,marginBottom:12};
+  const h={fontSize:13,fontWeight:800,color:T.text,margin:"18px 0 8px"};
+  const help={fontSize:12,color:T.muted,lineHeight:1.5,marginBottom:12};
+  const orgCompanies=companies;
+
+  return (
+    <Sheet open={!!tenancy} onClose={onClose} title="Deposit">
+      {tenancy&&<div style={{fontSize:13,color:T.muted,marginTop:-6,marginBottom:12}}>{tenancy.tenant_name||"Unnamed tenant"}</div>}
+      {notReady&&<Banner kind="error">Deposit tracking isn't set up in the database yet, so nothing can be saved here.</Banner>}
+      {!notReady&&<>
+        {lab&&<div data-testid="deposit-status" style={{background:lab.color+"1c",border:`1px solid ${lab.color}55`,borderRadius:12,padding:12,marginBottom:14}}>
+          <div style={{fontSize:15,fontWeight:800,color:lab.color}}>{lab.text}</div>
+          {st.deadline&&<div style={{fontSize:12,color:T.text,marginTop:4}}>Deadline for protection and for giving the required information: {fmtDate(st.deadline)} (day 30, counting the payment day as day 1)</div>}
+          {(st.review_reasons||[]).length>0&&<ul style={{margin:"8px 0 0",paddingLeft:18,fontSize:12,color:T.text,lineHeight:1.5}}>{st.review_reasons.map(x=><li key={x}>{x}</li>)}</ul>}
+          {(st.missing||[]).length>0&&<>
+            <div style={{fontSize:11,fontWeight:700,color:T.muted,textTransform:"uppercase",letterSpacing:"0.08em",marginTop:10}}>Still to record</div>
+            <ul style={{margin:"4px 0 0",paddingLeft:18,fontSize:12,color:T.text,lineHeight:1.5}}>{st.missing.map(x=><li key={x}>{x}</li>)}</ul>
+          </>}
+        </div>}
+
+        <div style={SMALL_LABEL}>Was a deposit taken for this contract?</div>
+        <div style={{display:"flex",gap:6,marginBottom:14}}>
+          {[["yes","Yes"],["no","No deposit"],["","Not recorded"]].map(([v,l])=>(
+            <button key={l} onClick={()=>setF({...f,deposit_taken:v})} style={{flex:1,padding:"9px 4px",borderRadius:10,fontSize:13,fontWeight:700,cursor:"pointer",background:(f.deposit_taken||"")===v?T.accent:"transparent",color:(f.deposit_taken||"")===v?"#fff":T.text,border:`1px solid ${(f.deposit_taken||"")===v?T.accent:T.border2}`}}>{l}</button>
+          ))}
+        </div>
+
+        {f.deposit_taken==="yes"&&<>
+          <Input label="Deposit (£)" type="number" step="any" value={f.deposit_amount??""} onChange={e=>setF({...f,deposit_amount:e.target.value})}/>
+          <div style={{marginBottom:14}}>
+            <div style={SMALL_LABEL}>Deposit scheme</div>
+            <select value={f.deposit_scheme||""} onChange={e=>setF({...f,deposit_scheme:e.target.value})} style={FIELD_STYLE}>
+              <option value="">Select…</option>
+              {DEPOSIT_SCHEMES.map(s=><option key={s}>{s}</option>)}
+            </select>
+          </div>
+          <Input label="Scheme reference (optional)" type="text" value={f.deposit_ref||""} onChange={e=>setF({...f,deposit_ref:e.target.value})}/>
+          <Input label="Date the deposit was first paid to the landlord or agent" type="date" value={f.deposit_date||""} onChange={e=>setF({...f,deposit_date:e.target.value})}/>
+          <div style={{...help,marginTop:-8}}>This is day 1. Not the move-in date, and not the date an agent passed it on. Leave blank if you don't know it.</div>
+          {t?.deposit_needs_review&&<div style={{...box,borderColor:T.purple+"77"}}>
+            <div style={{fontSize:13,color:T.text,lineHeight:1.5,marginBottom:8}}>This date was recorded before the deposit section existed, and it isn't confirmed what it means. Check it against the payment record.</div>
+            <TickRow checked={reviewOk} onChange={setReviewOk}>I've checked: this is the date the deposit was first paid to the landlord or agent</TickRow>
+          </div>}
+          <Input label="Date protected (scheme requirements met)" type="date" value={f.deposit_protected_date||""} onChange={e=>setF({...f,deposit_protected_date:e.target.value})}/>
+          <div style={{marginBottom:14}}>
+            <div style={SMALL_LABEL}>Landlord named on the contract</div>
+            <select value={f.landlord||""} onChange={e=>setF({...f,landlord:e.target.value})} style={FIELD_STYLE}>
+              <option value="">Check the contract and choose…</option>
+              {orgCompanies.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}
+              {t?.deposit_landlord_company_id&&!orgCompanies.some(c=>c.id===t.deposit_landlord_company_id)&&<option value={t.deposit_landlord_company_id}>A company you can't see</option>}
+              <option value="__other">Someone else (type the name)</option>
+            </select>
+          </div>
+          {f.landlord==="__other"&&<Input label="Landlord's name as on the contract" type="text" value={f.deposit_landlord_other||""} onChange={e=>setF({...f,deposit_landlord_other:e.target.value})}/>}
+        </>}
+        {f.deposit_taken==="no"&&<div style={help}>Choose this only if you've confirmed no deposit was paid by anyone for this contract.</div>}
+        {err&&<Banner kind="error">{err}</Banner>}
+        {saved&&!err&&<Banner kind="ok">Saved.</Banner>}
+        <button onClick={saveDetails} disabled={busy} style={{width:"100%",background:T.accent,color:"#fff",border:"none",borderRadius:10,padding:13,fontSize:14,fontWeight:700,cursor:busy?"not-allowed":"pointer",opacity:busy?0.6:1,marginBottom:6}}>Save deposit details</button>
+
+        {f.deposit_taken==="yes"&&savedTaken==="yes"&&<>
+          <div style={h}>Scheme certificate</div>
+          <div style={box}>
+            <div style={help}>Proof of protection only. Storing it doesn't count as the required information being given.</div>
+            {t.deposit_cert_path
+              ? <div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center"}}>
+                  <span style={{fontSize:13,color:T.text,flex:"1 1 100%",wordBreak:"break-all"}}>📄 {t.deposit_cert_name||"Certificate"}</span>
+                  <Btn label="Download" small variant="ghost" disabled={busy} onClick={()=>openFile(t.deposit_cert_path,t.deposit_cert_name,"download")}/>
+                  <FilePick label="Replace" disabled={busy} onPick={pickCert}/>
+                  <Btn label="Remove" small variant="danger" disabled={busy} onClick={removeCert}/>
+                </div>
+              : <FilePick label="Attach certificate" disabled={busy} onPick={pickCert}/>}
+          </div>
+
+          <div style={h}>Who must be given the required information</div>
+          <div style={help}>Add each joint contract-holder and anyone who paid the deposit on their behalf, as separate people.</div>
+          {recips.length===0&&<div style={{...help,fontStyle:"italic"}}>Nobody added yet.</div>}
+          {recips.map(r=>{
+            const rs=rStatus[r.id]; const e=rEdit[r.id]||{};
+            const files=evid.filter(ev=>links.some(l=>l.evidence_id===ev.id&&l.recipient_id===r.id));
+            return (
+              <div key={r.id} data-testid="recipient" style={{...box,borderLeft:`3px solid ${rs?.ready?T.green:T.amber}`}}>
+                <div style={{display:"flex",justifyContent:"space-between",gap:8,marginBottom:8}}>
+                  <div style={{minWidth:0}}><div style={{fontSize:14,fontWeight:700,color:T.text,wordBreak:"break-word"}}>{r.name}</div><div style={{fontSize:11,color:T.muted}}>{(DEPOSIT_ROLES.find(x=>x[0]===r.role)||[])[1]}</div></div>
+                  <Pill label={rs?.ready?"Recorded":"Incomplete"} color={rs?.ready?T.green:T.amber}/>
+                </div>
+                <Input label="Date given" type="date" value={e.given_date||""} onChange={ev=>setREdit({...rEdit,[r.id]:{...e,given_date:ev.target.value}})}/>
+                <div style={{marginBottom:14}}>
+                  <div style={SMALL_LABEL}>How it was given</div>
+                  <select value={e.given_method||""} onChange={ev=>setREdit({...rEdit,[r.id]:{...e,given_method:ev.target.value}})} style={FIELD_STYLE}>
+                    <option value="">Select…</option>
+                    {DEPOSIT_METHODS.map(([v,l])=><option key={v} value={v}>{l}</option>)}
+                  </select>
+                </div>
+                {e.given_method==="other"&&<Input label="Describe how" type="text" value={e.given_method_note||""} onChange={ev=>setREdit({...rEdit,[r.id]:{...e,given_method_note:ev.target.value}})}/>}
+                <div style={{fontSize:12,color:T.muted,marginBottom:8}}>Evidence covering this person: {files.length?files.map(x=>x.doc_name).join(", "):"none linked yet"}</div>
+                {rs&&rs.missing&&rs.missing.length>0&&<ul style={{margin:"0 0 10px",paddingLeft:18,fontSize:12,color:T.text,lineHeight:1.5}}>{rs.missing.map(x=><li key={x}>{x}</li>)}</ul>}
+                <div style={{display:"flex",gap:8,alignItems:"center"}}>
+                  <Btn label="Save" small disabled={busy} onClick={()=>saveRecipient(r)}/>
+                  <div style={{flex:1}}/>
+                  <button onClick={()=>{ if(window.confirm(`Remove ${r.name} from the list?`)) removeRecipient(r); }} disabled={busy} style={{background:"none",border:"none",color:T.red,fontSize:12,fontWeight:600,textDecoration:"underline",cursor:"pointer"}}>Remove</button>
+                </div>
+              </div>
+            );
+          })}
+          <div style={box}>
+            <Input label="Add a person" type="text" value={newR.name} onChange={e=>setNewR({...newR,name:e.target.value})} placeholder="Full name"/>
+            <div style={{marginBottom:12}}>
+              <select value={newR.role} onChange={e=>setNewR({...newR,role:e.target.value})} style={FIELD_STYLE}>
+                {DEPOSIT_ROLES.map(([v,l])=><option key={v} value={v}>{l}</option>)}
+              </select>
+            </div>
+            <Btn label="+ Add person" small disabled={busy} onClick={addRecipient}/>
+          </div>
+          <div style={{...box,borderColor:t.deposit_recipients_complete?T.green+"77":T.border}}>
+            <TickRow checked={t.deposit_recipients_complete} disabled={busy} onChange={setComplete}>I've checked the contract and payment records: this list includes every joint contract-holder and everyone who paid the deposit on their behalf.</TickRow>
+            <div style={{...help,marginBottom:0}}>Adding or removing a person clears this tick.</div>
+          </div>
+
+          <div style={h}>Evidence of what was sent and to whom</div>
+          <div style={help}>Upload proof of what was sent, such as the sent email, a signed receipt or a proof of posting. One file can cover several people, but only tick a person if the file actually shows it went to them. Nothing here creates or sends paperwork.</div>
+          {evid.map(ev=>(
+            <div key={ev.id} data-testid="evidence" style={box}>
+              <div style={{fontSize:13,fontWeight:700,color:T.text,wordBreak:"break-all",marginBottom:8}}>📄 {ev.doc_name}</div>
+              <TextArea label="What was sent and to whom" defaultValue={ev.description||""} onBlur={e=>{ if((e.target.value||"")!==(ev.description||"")) setEvDescription(ev,e.target.value); }}/>
+              <div style={SMALL_LABEL}>This file shows it included</div>
+              {DEPOSIT_CHECKLIST.map(([k,l])=><TickRow key={k} checked={ev[k]} disabled={busy} onChange={v=>setEvFlag(ev,k,v)}>{l}</TickRow>)}
+              <div style={SMALL_LABEL}>This file shows it was given to</div>
+              {recips.length===0&&<div style={help}>Add people above first.</div>}
+              {recips.map(r=><TickRow key={r.id} checked={links.some(l=>l.evidence_id===ev.id&&l.recipient_id===r.id)} disabled={busy} onChange={v=>setLink(ev,r,v)}>{r.name}</TickRow>)}
+              <div style={{display:"flex",gap:8,flexWrap:"wrap"}}>
+                <Btn label="Download" small variant="ghost" disabled={busy} onClick={()=>openFile(ev.doc_path,ev.doc_name,"download")}/>
+                <Btn label="Share" small variant="ghost" disabled={busy} onClick={()=>openFile(ev.doc_path,ev.doc_name,"share")}/>
+                <Btn label="Remove" small variant="danger" disabled={busy} onClick={()=>removeEvidence(ev)}/>
+              </div>
+            </div>
+          ))}
+          {err&&<Banner kind="error">{err}</Banner>}
+          <div style={box}>
+            <Input label="Describe the file (optional)" type="text" value={evDesc} onChange={e=>setEvDesc(e.target.value)} placeholder="e.g. Email to both contract-holders with the full pack"/>
+            <FilePick label="+ Upload evidence file" disabled={busy} onPick={pickEvidence}/>
+          </div>
+        </>}
+        {f.deposit_taken==="yes"&&savedTaken!=="yes"&&<div style={help}>Save the deposit details to add the certificate, the people, and evidence.</div>}
+        <div style={{fontSize:11,color:T.muted,lineHeight:1.5,marginTop:14}}>This shows what's been recorded here, worked out from the dates and files above. It isn't legal advice and doesn't confirm legal compliance.</div>
+      </>}
+    </Sheet>
   );
 }
 
@@ -573,6 +905,8 @@ export default function App() {
   const [checks,setChecks]     = useState([]);
   const [financials,setFinancials] = useState([]);
   const [tenancies,setTenancies] = useState([]);
+  const [depStatus,setDepStatus] = useState({});
+  const [depOpen,setDepOpen]     = useState(null);
   const [search,setSearch]     = useState("");
   const [sheetError,setSheetError] = useState(null);
   const [accountOpen,setAccountOpen] = useState(false);
@@ -630,9 +964,24 @@ export default function App() {
         setChecks(chks||[]);
         setFinancials(fins||[]);
         setTenancies(tens||[]);
+        await loadDepositStatus(tens);
       } else { setChecks([]); setFinancials([]); setTenancies([]); }
     } else { setProperties([]); setChecks([]); setFinancials([]); setTenancies([]); }
     setLoading(false);
+  }
+
+  async function loadDepositStatus(list) {
+    const ids=(list||[]).map(t=>t.id);
+    if(!ids.length) { setDepStatus({}); return; }
+    const { data, error } = await supabase.from("tenancy_deposit_status").select("*").in("tenancy_id",ids);
+    setDepStatus(error?{}:Object.fromEntries((data||[]).map(x=>[x.tenancy_id,x])));
+  }
+  async function refreshDeposit(tid) {
+    if(!tid) return;
+    const { data } = await supabase.from("tenancies").select("*").eq("id",tid).maybeSingle();
+    if(data) setTenancies(prev=>prev.map(t=>t.id===tid?data:t));
+    const { data:st, error } = await supabase.from("tenancy_deposit_status").select("*").eq("tenancy_id",tid).maybeSingle();
+    if(!error&&st) setDepStatus(prev=>({...prev,[tid]:st}));
   }
 
   // Navigation
@@ -814,9 +1163,6 @@ export default function App() {
       end_date:       form.end_date||null,
       rent_amount:    form.rent_amount===""||form.rent_amount==null ? null : parseFloat(form.rent_amount),
       rent_frequency: form.rent_frequency||"monthly",
-      deposit_amount: form.deposit_amount===""||form.deposit_amount==null ? null : parseFloat(form.deposit_amount),
-      deposit_scheme: form.deposit_scheme||null,
-      deposit_ref:    (form.deposit_ref||"").trim()||null,
       break_clause:   form.break_clause||null,
       doc_link:       fixUrl(form.doc_link)||null,
       notes:          (form.notes||"").trim()||null,
@@ -824,7 +1170,7 @@ export default function App() {
     if(sheet==="addTenancy") {
       const { data, error } = await supabase.from("tenancies").insert({...payload,property_id:sheetTarget.propertyId}).select().single();
       if(error) { setSheetError("Couldn't save: "+error.message); return; }
-      if(data) setTenancies(prev=>[data,...prev]);
+      if(data) { setTenancies(prev=>[data,...prev]); refreshDeposit(data.id); }
     } else {
       const { data, error } = await supabase.from("tenancies").update(payload).eq("id",sheetTarget.id).select().single();
       if(error) { setSheetError("Couldn't save: "+error.message); return; }
@@ -834,8 +1180,13 @@ export default function App() {
   }
   async function handleDeleteTenancy() {
     if(!sheetTarget) return;
+    const cur=tenancies.find(x=>x.id===sheetTarget.id)||sheetTarget;
+    const files=[cur.deposit_cert_path];
+    const ev=await supabase.from("deposit_evidence").select("doc_path").eq("tenancy_id",sheetTarget.id);
+    if(!ev.error) (ev.data||[]).forEach(x=>files.push(x.doc_path));
     const { error } = await supabase.from("tenancies").delete().eq("id",sheetTarget.id);
     if(error) { setSheetError("Couldn't delete: "+error.message); return; }
+    for(const fp of files) await removeDocFile(fp);
     setTenancies(prev=>prev.filter(t=>t.id!==sheetTarget.id));
     closeSheet();
   }
@@ -856,7 +1207,22 @@ export default function App() {
       return { id:"mort-"+f.id, type:"Mortgage renewal", due:f.mortgage_renewal, property_id:f.property_id, property_address:prop?.address, company_name:co?.name, isMortgage:true };
     });
   }
+  function getDepositItems() {
+    const todayStr=new Date().toLocaleDateString("en-CA");
+    return tenancies.filter(isCurrentTenancy).map(t=>{
+      const st=depStatus[t.id], lab=depositLabel(st);
+      if(!st||!lab) return null;
+      let due=null;
+      if(lab.checkNow) due=todayStr;
+      else if(st.status==="open"||st.status==="overdue") due=st.deadline;
+      else return null;
+      const prop=properties.find(p=>p.id===t.property_id);
+      const co=prop?companies.find(c=>c.id===prop.company_id):null;
+      return { id:"dep-"+t.id, type:"Deposit: "+lab.short, due, dueLabel:lab.checkNow?"Check now":null, property_id:t.property_id, property_address:prop?.address, company_name:co?.name, isDeposit:true, tenancy_id:t.id };
+    }).filter(Boolean);
+  }
   function openItem(ch) {
+    if(ch.isDeposit) { const t=tenancies.find(x=>x.id===ch.tenancy_id); if(t) setDepOpen(t); return; }
     if(ch.isMortgage) { const f=financials.find(x=>x.property_id===ch.property_id)||{}; openSheet("editFinancials",{...f,propertyId:ch.property_id}); }
     else openSheet("editCheck",ch);
   }
@@ -879,7 +1245,7 @@ export default function App() {
   if(recovering) return <ResetPasswordScreen onDone={()=>setRecovering(false)}/>;
 
   const allChecks  = getAllChecks();
-  const allItems   = [...allChecks, ...getMortgageItems()].sort((a,b)=>getDaysUntil(a.due)-getDaysUntil(b.due));
+  const allItems   = [...allChecks, ...getMortgageItems(), ...getDepositItems()].sort((a,b)=>getDaysUntil(a.due)-getDaysUntil(b.due));
   const alerts     = allItems.filter(ch=>getDaysUntil(ch.due)<=90);
   const q          = search.trim().toLowerCase();
   const searchResults = q ? properties.filter(p=>{
@@ -1138,6 +1504,11 @@ export default function App() {
                       <div><div style={{fontSize:10,color:T.muted}}>Started</div><div style={{fontSize:13,fontWeight:700,color:T.text}}>{fmtDate(t.start_date)}</div></div>
                       <div><div style={{fontSize:10,color:T.muted}}>Ends</div><div style={{fontSize:13,fontWeight:700,color:endDays!==null&&endDays>=0&&endDays<=90?STATUS_COLOR[getStatus(endDays)]:T.text}}>{t.end_date?fmtDate(t.end_date):"Rolling / not set"}</div></div>
                     </div>
+                    {(()=>{ const lab=depositLabel(depStatus[t.id]); return (
+                      <div style={{display:"flex",alignItems:"center",gap:8,marginTop:12,paddingTop:10,borderTop:`1px solid ${T.border}`}} onClick={e=>e.stopPropagation()}>
+                        <div data-testid="deposit-card-status" style={{flex:1,minWidth:0,fontSize:12,fontWeight:700,color:lab?lab.color:T.muted}}>{lab?lab.text:"Deposit"}</div>
+                        <Btn label="Deposit" small variant="ghost" onClick={()=>setDepOpen(t)}/>
+                      </div>); })()}
                     {(t.tenant_phone||t.tenant_email||t.doc_link)&&(
                       <div style={{display:"flex",gap:14,flexWrap:"wrap",marginTop:12,paddingTop:10,borderTop:`1px solid ${T.border}`}} onClick={e=>e.stopPropagation()}>
                         {t.tenant_phone&&<a href={`tel:${t.tenant_phone.replace(/\s+/g,"")}`} style={{fontSize:13,fontWeight:600,color:T.accent,textDecoration:"none"}}>📞 {t.tenant_phone}</a>}
@@ -1335,15 +1706,10 @@ export default function App() {
             {RENT_FREQS.map(([v,l])=><option key={v} value={v}>{l}</option>)}
           </select>
         </div>
-        <Input label="Deposit (£)" type="number" step="any" value={form.deposit_amount??""} onChange={e=>setForm({...form,deposit_amount:e.target.value})}/>
-        <div style={{marginBottom:14}}>
-          <div style={{fontSize:11,fontWeight:700,color:T.muted,textTransform:"uppercase",letterSpacing:"0.08em",marginBottom:6}}>Deposit scheme</div>
-          <select value={form.deposit_scheme||""} onChange={e=>setForm({...form,deposit_scheme:e.target.value})} style={FIELD_STYLE}>
-            <option value="">Select…</option>
-            {DEPOSIT_SCHEMES.map(s=><option key={s}>{s}</option>)}
-          </select>
+        <div style={{background:T.surface,border:`1px solid ${T.border}`,borderRadius:10,padding:12,marginBottom:14,fontSize:13,color:T.muted,lineHeight:1.5}}>
+          Deposit details are in their own Deposit section.{sheet==="addTenancy"&&" Save the tenant first, then tap Deposit on their card."}
+          {sheet==="editTenancy"&&<div style={{marginTop:8}}><Btn label="Open deposit section" small variant="ghost" onClick={()=>{ const tt=tenancies.find(x=>x.id===sheetTarget?.id)||sheetTarget; closeSheet(); setDepOpen(tt); }}/></div>}
         </div>
-        <Input label="Deposit reference (optional)" type="text" value={form.deposit_ref||""} onChange={e=>setForm({...form,deposit_ref:e.target.value})}/>
         <Input label="Tenancy document link (optional)" type="text" inputMode="url" autoCapitalize="none" value={form.doc_link||""} onChange={e=>setForm({...form,doc_link:e.target.value})} placeholder="Paste a Google Drive / Dropbox / OneDrive link"/>
         <TextArea label="Notes (optional)" value={form.notes||""} onChange={e=>setForm({...form,notes:e.target.value})}/>
         {sheetError&&<Banner kind="error">{sheetError}</Banner>}
@@ -1353,6 +1719,8 @@ export default function App() {
         </div>
         {sheet==="editTenancy"&&<DeleteRow label="Delete this tenancy" what="this tenancy record" onConfirm={handleDeleteTenancy}/>}
       </Sheet>
+
+      <DepositSheet tenancy={depOpen} companies={companies} onClose={()=>setDepOpen(null)} onChanged={()=>depOpen&&refreshDeposit(depOpen.id)}/>
 
       <AccountSheet open={accountOpen} onClose={()=>setAccountOpen(false)} email={session.user.email}/>
 
