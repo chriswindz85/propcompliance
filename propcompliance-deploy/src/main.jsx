@@ -1,6 +1,6 @@
 import React from 'react'
 import ReactDOM from 'react-dom/client'
-import App from './App.jsx'
+import App, { StagingBanner } from './App.jsx'
 
 // Simple in-memory storage shim that mirrors the window.storage API
 // used in Claude artifacts. Data persists via localStorage.
@@ -30,6 +30,7 @@ window.storage = {
 
 ReactDOM.createRoot(document.getElementById('root')).render(
   <React.StrictMode>
+    <StagingBanner />
     <App />
   </React.StrictMode>,
 )

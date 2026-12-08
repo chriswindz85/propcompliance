@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test:deposit": "node tests/deposit/run.mjs"
+    "test:deposit": "node tests/deposit/run.mjs && node tests/deposit/recovery.mjs && node tests/deposit/rollback.mjs"
   },
   "dependencies": {
     "react": "^18.2.0",

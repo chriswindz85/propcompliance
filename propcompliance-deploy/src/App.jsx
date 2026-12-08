@@ -895,6 +895,12 @@ function TeamSheet({ open, onClose, orgId, companies, myId }) {
 }
 
 // ─── Main App ─────────────────────────────────────────────────────────────────
+const IS_STAGING = import.meta.env.VITE_APP_ENV === "staging";
+export function StagingBanner() {
+  if(!IS_STAGING) return null;
+  return <div style={{position:"fixed",top:0,left:0,right:0,zIndex:9999,background:"#7c2d12",color:"#fff",fontSize:12,fontWeight:800,textAlign:"center",padding:"calc(env(safe-area-inset-top) + 3px) 8px 3px",letterSpacing:"0.05em",pointerEvents:"none"}}>STAGING · TEST DATA ONLY · NOT THE REAL APP</div>;
+}
+
 export default function App() {
   const { isIPad } = useDevice();
   const [session,setSession]   = useState(null);
@@ -1180,13 +1186,8 @@ export default function App() {
   }
   async function handleDeleteTenancy() {
     if(!sheetTarget) return;
-    const cur=tenancies.find(x=>x.id===sheetTarget.id)||sheetTarget;
-    const files=[cur.deposit_cert_path];
-    const ev=await supabase.from("deposit_evidence").select("doc_path").eq("tenancy_id",sheetTarget.id);
-    if(!ev.error) (ev.data||[]).forEach(x=>files.push(x.doc_path));
     const { error } = await supabase.from("tenancies").delete().eq("id",sheetTarget.id);
     if(error) { setSheetError("Couldn't delete: "+error.message); return; }
-    for(const fp of files) await removeDocFile(fp);
     setTenancies(prev=>prev.filter(t=>t.id!==sheetTarget.id));
     closeSheet();
   }
@@ -1228,8 +1229,26 @@ export default function App() {
   }
   function goToProperty(p) { setTab("home"); setSearch(""); setStack([{type:"company",id:p.company_id},{type:"property",id:p.id}]); setPropTab("compliance"); }
 
-  function downloadBackup() {
-    const payload = { app:"PropCompliance", exported_at:new Date().toISOString(), exported_by:session.user.email, companies, properties, checks, financials, tenancies };
+  async function downloadBackup() {
+    const tIds=tenancies.map(t=>t.id);
+    let deposit_recipients=[], deposit_evidence=[], deposit_evidence_recipients=[], warnings=[];
+    if(tIds.length) {
+      const [r,e,l]=await Promise.all([
+        supabase.from("deposit_recipients").select("*").in("tenancy_id",tIds),
+        supabase.from("deposit_evidence").select("*").in("tenancy_id",tIds),
+        supabase.from("deposit_evidence_recipients").select("*").in("tenancy_id",tIds),
+      ]);
+      if(r.error||e.error||l.error) warnings.push("Deposit records could not be read: "+((r.error||e.error||l.error).message||"unknown error"));
+      deposit_recipients=r.data||[]; deposit_evidence=e.data||[]; deposit_evidence_recipients=l.data||[];
+    }
+    const files=[
+      ...checks.filter(c=>c.doc_path).map(c=>({bucket:DOC_BUCKET,path:c.doc_path,name:c.doc_name,kind:"check_document",row:c.id})),
+      ...tenancies.filter(t=>t.deposit_cert_path).map(t=>({bucket:DOC_BUCKET,path:t.deposit_cert_path,name:t.deposit_cert_name,kind:"deposit_certificate",row:t.id})),
+      ...deposit_evidence.map(ev=>({bucket:DOC_BUCKET,path:ev.doc_path,name:ev.doc_name,kind:"deposit_evidence",row:ev.id})),
+    ];
+    const payload = { app:"PropCompliance", backup_format:2, exported_at:new Date().toISOString(), exported_by:session.user.email,
+      files_included:false, files_note:"This file lists stored documents (path and name) but does not contain the documents themselves.",
+      warnings, companies, properties, checks, financials, tenancies, deposit_recipients, deposit_evidence, deposit_evidence_recipients, files };
     const blob = new Blob([JSON.stringify(payload,null,2)],{type:"application/json"});
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -1562,7 +1581,8 @@ export default function App() {
           <Card>
             <div style={{fontSize:14,fontWeight:600,color:T.text,marginBottom:4}}>Back up your data</div>
             <div style={{fontSize:12,color:T.muted,marginBottom:12,lineHeight:1.5}}>
-              Downloads a file with everything you can see here (companies, properties, checks, financials, tenants). Do this now and then, and always before big changes.
+              Downloads a file with everything you can see here (companies, properties, checks, financials, tenants and deposit records). Do this now and then, and always before big changes.
+              <br/><b style={{color:T.text}}>It doesn't include the uploaded documents themselves</b>, only a list of them. Keep your own copies of certificates and evidence.
             </div>
             <Btn label="Download backup" onClick={downloadBackup}/>
           </Card>
